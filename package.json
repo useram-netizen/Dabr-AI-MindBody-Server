@@ -1,0 +1,15 @@
+{
+  "name": "ghl-webhook-test",
+  "version": "1.0.0",
+  "description": "Minimal Express server for testing GoHighLevel Custom Action webhooks",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "chrono-node": "^2.10.1",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "luxon": "^3.7.2"
+  }
+}
