@@ -69,6 +69,63 @@ const MAX_CLASSES_IN_SUMMARY = 5;
 // do it in this zone — not the server's own local timezone.
 const STUDIO_TIMEZONE = "America/New_York";
 
+/**
+ * Wraps fetch() with basic retry-with-backoff and rate-limit protection.
+ * Retries on a thrown error (network failure/timeout) or a 429/5xx
+ * response, up to `retries` additional attempts beyond the initial one. On
+ * a 429 with a Retry-After header, waits that many seconds instead of the
+ * default delay.
+ *
+ * This is purely additive: on final failure it returns the failed response
+ * (or throws the final error) exactly as a plain fetch() would, so all the
+ * existing per-item try/catch and !response.ok handling in this file keeps
+ * working unchanged on top of it.
+ */
+async function fetchWithRetry(url, options, retries = 2, delayMs = 1000) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    let response;
+
+    try {
+      response = await fetch(url, options);
+    } catch (error) {
+      if (attempt === retries) {
+        throw error;
+      }
+
+      console.warn(
+        `fetchWithRetry: ${url} threw "${error.message}" — retrying in ${delayMs}ms (attempt ${attempt + 1}/${retries})`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      continue;
+    }
+
+    const shouldRetry = response.status === 429 || response.status >= 500;
+
+    if (!shouldRetry || attempt === retries) {
+      return response;
+    }
+
+    let waitMs = delayMs;
+
+    if (response.status === 429) {
+      const retryAfterHeader =
+        response.headers && response.headers.get
+          ? response.headers.get("Retry-After")
+          : null;
+      const retryAfterSeconds = Number(retryAfterHeader);
+
+      if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
+        waitMs = retryAfterSeconds * 1000;
+      }
+    }
+
+    console.warn(
+      `fetchWithRetry: ${url} returned ${response.status} — retrying in ${waitMs}ms (attempt ${attempt + 1}/${retries})`,
+    );
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+}
+
 // --- Mindbody access token caching -------------------------------------
 // Mindbody access tokens expire, so instead of a hardcoded env var, we
 // fetch one on demand and cache it in memory until it's about to expire.
@@ -84,7 +141,7 @@ async function getMindbodyAccessToken(siteId) {
     return cached.token;
   }
 
-  const response = await fetch(
+  const response = await fetchWithRetry(
     "https://api.mindbodyonline.com/public/v6/usertoken/issue",
     {
       method: "POST",
@@ -187,6 +244,35 @@ function classMatchesLocation(mbClass, location) {
   const name = mbClass.Location?.Name ?? "";
   const normalizedLocation = location.toLowerCase().replace(/'?s$/, "");
   return name.toLowerCase().includes(normalizedLocation);
+}
+
+// Normalizes a location string for comparison: lowercase, strip a trailing
+// "s" or "'s" (handles both "caller said plural of a singular real name"
+// and "caller said singular of a plural real name" via substring logic below).
+function normalizeLocationForMatch(str) {
+  return str.toLowerCase().replace(/'?s$/, "").trim();
+}
+
+// Resolves a caller's raw location phrase to one of the canonical
+// KNOWN_LOCATIONS entries, tolerating singular/plural/possessive mismatches
+// in either direction. Returns null if nothing matches.
+function resolveKnownLocation(rawLocation) {
+  if (!rawLocation || !rawLocation.trim()) return null;
+
+  const normalizedInput = normalizeLocationForMatch(rawLocation);
+
+  for (const known of KNOWN_LOCATIONS) {
+    const normalizedKnown = normalizeLocationForMatch(known);
+    if (
+      normalizedInput === normalizedKnown ||
+      normalizedKnown.includes(normalizedInput) ||
+      normalizedInput.includes(normalizedKnown)
+    ) {
+      return known;
+    }
+  }
+
+  return null;
 }
 
 // True if the caller's className (if any) matches this class's real name.
@@ -292,12 +378,33 @@ function buildSpokenSummary(
 app.post("/webhooks/ghl-schedule-query", async (req, res) => {
   const { userQuery, date, location, className } = req.body;
 
-  // If the caller didn't specify a location, default to Albertson.
   const locationWasExplicit = Boolean(location && location.trim());
-  const resolvedLocation = locationWasExplicit
-    ? location.trim()
-    : DEFAULT_LOCATION;
-  const resolvedSiteId = LOCATION_SITE_IDS[resolvedLocation] ?? DEFAULT_SITE_ID;
+
+  // New default behavior: if no location was given, don't silently assume
+  // one — ask the caller which of the three locations they mean, same style
+  // as the existing "location not recognized" message.
+  if (!locationWasExplicit) {
+    const locationsList =
+      KNOWN_LOCATIONS.length > 2
+        ? `${KNOWN_LOCATIONS.slice(0, -1).join(", ")}, and ${KNOWN_LOCATIONS[KNOWN_LOCATIONS.length - 1]}`
+        : KNOWN_LOCATIONS.join(" and ");
+    console.log("No location given — asking caller to choose one.");
+    return res.status(200).json({
+      response: `We have three locations: ${locationsList}. Which one would you like the schedule for?`,
+      moreClasses: [],
+    });
+  }
+
+  // Resolve the caller's raw location phrase to a canonical known location,
+  // tolerating singular/plural/possessive differences (e.g. "Fresh Meadow"
+  // should resolve to "Fresh Meadows"). If nothing matches, fall through
+  // with the raw phrase so the existing "location not recognized" branch
+  // further down still fires correctly with the caller's original wording.
+  const matchedKnownLocation = resolveKnownLocation(location.trim());
+  const resolvedLocation = matchedKnownLocation ?? location.trim();
+  const resolvedSiteId = matchedKnownLocation
+    ? LOCATION_SITE_IDS[matchedKnownLocation]
+    : DEFAULT_SITE_ID;
 
   console.log("--- GHL Custom Action received ---");
   console.dir(req.body, { depth: null });
@@ -333,7 +440,7 @@ app.post("/webhooks/ghl-schedule-query", async (req, res) => {
 
     let accessToken = await getMindbodyAccessToken(resolvedSiteId);
 
-    let mbResponse = await fetch(url, {
+    let mbResponse = await fetchWithRetry(url, {
       method: "GET",
       headers: {
         "Api-Key": MINDBODY_API_KEY,
@@ -351,7 +458,7 @@ app.post("/webhooks/ghl-schedule-query", async (req, res) => {
       );
       delete tokenCacheBySite[resolvedSiteId];
       accessToken = await getMindbodyAccessToken(resolvedSiteId);
-      mbResponse = await fetch(url, {
+      mbResponse = await fetchWithRetry(url, {
         method: "GET",
         headers: {
           "Api-Key": MINDBODY_API_KEY,
