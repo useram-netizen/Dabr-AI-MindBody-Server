@@ -29,14 +29,16 @@ app.use(express.json());
 const PORT = 3000;
 
 // --- Startup env var check --------------------------------------------------
-// Mindbody's API requires both of these to authenticate. If either is
-// missing, fail loudly and immediately instead of limping along and
-// failing on the first real request.
-const { MINDBODY_API_KEY, MINDBODY_ACCESS_TOKEN } = process.env;
+// Mindbody's API requires all three of these to authenticate (the access
+// token itself is fetched automatically at request time — see
+// getMindbodyAccessToken() below). If any are missing, fail loudly and
+// immediately instead of limping along and failing on the first real request.
+const { MINDBODY_API_KEY, MINDBODY_STAFF_USERNAME, MINDBODY_STAFF_PASSWORD } =
+  process.env;
 
-if (!MINDBODY_API_KEY || !MINDBODY_ACCESS_TOKEN) {
+if (!MINDBODY_API_KEY || !MINDBODY_STAFF_USERNAME || !MINDBODY_STAFF_PASSWORD) {
   console.error(
-    "Missing required environment variables. Please set MINDBODY_API_KEY and MINDBODY_ACCESS_TOKEN (see .env.example).",
+    "Missing required environment variables. Please set MINDBODY_API_KEY, MINDBODY_STAFF_USERNAME, and MINDBODY_STAFF_PASSWORD (see .env.example).",
   );
   process.exit(1);
 }
@@ -61,6 +63,60 @@ const MAX_CLASSES_IN_SUMMARY = 5;
 // or generate a date/time for comparison against the schedule, we must
 // do it in this zone — not the server's own local timezone.
 const STUDIO_TIMEZONE = "America/New_York";
+
+// --- Mindbody access token caching -------------------------------------
+// Mindbody access tokens expire, so instead of a hardcoded env var, we
+// fetch one on demand and cache it in memory until it's about to expire.
+let cachedToken = null;
+let tokenExpiresAt = 0; // epoch ms
+
+// Returns a valid Mindbody access token, fetching a fresh one if we don't
+// have one cached or the cached one is about to expire.
+async function getMindbodyAccessToken() {
+  if (cachedToken && Date.now() < tokenExpiresAt - 5 * 60 * 1000) {
+    return cachedToken;
+  }
+
+  const response = await fetch(
+    "https://api.mindbodyonline.com/public/v6/usertoken/issue",
+    {
+      method: "POST",
+      headers: {
+        "Api-Key": MINDBODY_API_KEY,
+        SiteId: String(MINDBODY_SITE_ID),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        Username: process.env.MINDBODY_STAFF_USERNAME,
+        Password: process.env.MINDBODY_STAFF_PASSWORD,
+      }),
+    },
+  );
+
+  if (!response.ok) {
+    throw new Error(
+      `Failed to fetch Mindbody access token: ${response.status} ${await response.text()}`,
+    );
+  }
+
+  const data = await response.json();
+  const token = data.AccessToken;
+
+  // Decode the JWT's payload (the middle segment) to read its real "exp"
+  // claim, rather than assuming a fixed lifetime.
+  const payload = JSON.parse(
+    Buffer.from(token.split(".")[1], "base64").toString(),
+  );
+
+  cachedToken = token;
+  tokenExpiresAt = payload.exp * 1000;
+
+  console.log(
+    `Fetched new Mindbody access token, expires at ${new Date(tokenExpiresAt).toISOString()}`,
+  );
+
+  return cachedToken;
+}
 
 // --- Health check endpoint -------------------------------------------------
 // A simple way to confirm the server is up and responding, without
@@ -124,6 +180,28 @@ function classMatchesLocation(mbClass, location) {
   const name = mbClass.Location?.Name ?? "";
   const normalizedLocation = location.toLowerCase().replace(/'?s$/, "");
   return name.toLowerCase().includes(normalizedLocation);
+}
+
+// True if the caller's className (if any) matches this class's real name.
+// If no className was given, always returns true (no filtering applied —
+// preserves existing behavior when this feature isn't used).
+function classMatchesName(mbClass, className) {
+  if (!className || !className.trim()) return true;
+
+  const normalize = (str) =>
+    str
+      .toLowerCase()
+      .replace(/&/g, "and")
+      .replace(/[:(){}\[\]]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+
+  const realNameWords = normalize(mbClass.ClassDescription?.Name ?? "")
+    .split(" ")
+    .filter(Boolean);
+  const searchWords = normalize(className).split(" ").filter(Boolean);
+
+  return searchWords.every((word) => realNameWords.includes(word));
 }
 
 // True if the class's start time is still in the future relative to `nowInStudioZone`.
@@ -205,7 +283,7 @@ function buildSpokenSummary(
 // This is the URL you will paste into the GoHighLevel Voice AI Custom
 // Action configuration (via your ngrok URL + this path).
 app.post("/webhooks/ghl-schedule-query", async (req, res) => {
-  const { userQuery, date, location } = req.body;
+  const { userQuery, date, location, className } = req.body;
 
   // If the caller didn't specify a location, default to Albertson.
   const locationWasExplicit = Boolean(location && location.trim());
@@ -245,14 +323,35 @@ app.post("/webhooks/ghl-schedule-query", async (req, res) => {
 
     console.log("Mindbody request URL:", url.toString());
 
-    const mbResponse = await fetch(url, {
+    let accessToken = await getMindbodyAccessToken();
+
+    let mbResponse = await fetch(url, {
       method: "GET",
       headers: {
         "Api-Key": MINDBODY_API_KEY,
         SiteId: String(MINDBODY_SITE_ID),
-        Authorization: `Bearer ${MINDBODY_ACCESS_TOKEN}`,
+        Authorization: `Bearer ${accessToken}`,
       },
     });
+
+    // If the token was rejected (e.g. it expired between our cache check
+    // and Mindbody actually validating it), force a fresh one and retry
+    // exactly once before giving up.
+    if (mbResponse.status === 401) {
+      console.warn(
+        "Mindbody API returned 401 — refreshing access token and retrying once.",
+      );
+      cachedToken = null;
+      accessToken = await getMindbodyAccessToken();
+      mbResponse = await fetch(url, {
+        method: "GET",
+        headers: {
+          "Api-Key": MINDBODY_API_KEY,
+          SiteId: String(MINDBODY_SITE_ID),
+          Authorization: `Bearer ${accessToken}`,
+        },
+      });
+    }
 
     if (!mbResponse.ok) {
       throw new Error(
@@ -268,7 +367,8 @@ app.post("/webhooks/ghl-schedule-query", async (req, res) => {
     const filteredClasses = rawClasses
       .filter((c) => classMatchesLocation(c, resolvedLocation))
       .filter((c) => c.IsCanceled !== true)
-      .filter((c) => !isToday || classIsUpcoming(c, nowInStudioZone));
+      .filter((c) => !isToday || classIsUpcoming(c, nowInStudioZone))
+      .filter((c) => classMatchesName(c, className));
 
     // Soonest first, then only keep the next few so the spoken summary
     // stays short.
@@ -298,6 +398,19 @@ app.post("/webhooks/ghl-schedule-query", async (req, res) => {
       if (!locationMatchedAnything) {
         summary = `I don't have a location called '${location.trim()}' — we have two locations: ${KNOWN_LOCATIONS.join(" and ")}. Which one would you like?`;
       }
+    }
+    const classNameWasExplicit = Boolean(className && className.trim());
+    if (!summary && classes.length === 0 && classNameWasExplicit) {
+      const dayLabelForMessage =
+        dayPrefix(resolvedDate) === "Today"
+          ? "today"
+          : dayPrefix(resolvedDate).toLowerCase();
+      // dayLabelForMessage already starts with "on " for non-today/tomorrow
+      // dates (e.g. "on saturday, august 26th"), so don't double it up.
+      const dayPhrase = dayLabelForMessage.startsWith("on ")
+        ? dayLabelForMessage
+        : `on ${dayLabelForMessage}`;
+      summary = `I don't see a class called '${className.trim()}' ${dayPhrase} at ${resolvedLocation}. Would you like to hear the full schedule for that day instead?`;
     }
     if (!summary) {
       summary = buildSpokenSummary(

@@ -43,16 +43,21 @@ if (!MINDBODY_API_KEY || !MINDBODY_STAFF_USERNAME || !MINDBODY_STAFF_PASSWORD) {
   process.exit(1);
 }
 
-// Mindbody Site ID for this studio. Hardcoded for now since this server
-// only ever talks to one site.
-const MINDBODY_SITE_ID = 5744518;
+// Each location can live on a different Mindbody Site ID. Albertson and
+// East Meadow share a site; Fresh Meadows is on its own.
+const LOCATION_SITE_IDS = {
+  Albertson: 5744518,
+  "East Meadow": 5744518,
+  "Fresh Meadows": 5755023,
+};
+const DEFAULT_SITE_ID = 5744518;
 
 // If no location is given by the caller, assume they mean this one.
 const DEFAULT_LOCATION = "Albertson";
 
 // The full set of valid locations for this client, used when we need to
 // tell a caller their requested location wasn't recognized.
-const KNOWN_LOCATIONS = ["Albertson", "East Meadow"];
+const KNOWN_LOCATIONS = ["Albertson", "East Meadow", "Fresh Meadows"];
 
 // Don't let the spoken summary ramble on forever — only mention the
 // next few upcoming classes.
@@ -67,14 +72,16 @@ const STUDIO_TIMEZONE = "America/New_York";
 // --- Mindbody access token caching -------------------------------------
 // Mindbody access tokens expire, so instead of a hardcoded env var, we
 // fetch one on demand and cache it in memory until it's about to expire.
-let cachedToken = null;
-let tokenExpiresAt = 0; // epoch ms
+// Tokens are site-specific (confirmed via a real 401 "User token site id
+// does not match requested site" error), so the cache is keyed per site ID.
+const tokenCacheBySite = {}; // { [siteId]: { token, expiresAt } }
 
-// Returns a valid Mindbody access token, fetching a fresh one if we don't
-// have one cached or the cached one is about to expire.
-async function getMindbodyAccessToken() {
-  if (cachedToken && Date.now() < tokenExpiresAt - 5 * 60 * 1000) {
-    return cachedToken;
+// Returns a valid Mindbody access token for the given site ID, fetching a
+// fresh one if we don't have one cached for that site or it's about to expire.
+async function getMindbodyAccessToken(siteId) {
+  const cached = tokenCacheBySite[siteId];
+  if (cached && Date.now() < cached.expiresAt - 5 * 60 * 1000) {
+    return cached.token;
   }
 
   const response = await fetch(
@@ -83,7 +90,7 @@ async function getMindbodyAccessToken() {
       method: "POST",
       headers: {
         "Api-Key": MINDBODY_API_KEY,
-        SiteId: String(MINDBODY_SITE_ID),
+        SiteId: String(siteId),
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
@@ -108,14 +115,14 @@ async function getMindbodyAccessToken() {
     Buffer.from(token.split(".")[1], "base64").toString(),
   );
 
-  cachedToken = token;
-  tokenExpiresAt = payload.exp * 1000;
+  const expiresAt = payload.exp * 1000;
+  tokenCacheBySite[siteId] = { token, expiresAt };
 
   console.log(
-    `Fetched new Mindbody access token, expires at ${new Date(tokenExpiresAt).toISOString()}`,
+    `Fetched new Mindbody access token for site ${siteId}, expires at ${new Date(expiresAt).toISOString()}`,
   );
 
-  return cachedToken;
+  return token;
 }
 
 // --- Health check endpoint -------------------------------------------------
@@ -290,6 +297,7 @@ app.post("/webhooks/ghl-schedule-query", async (req, res) => {
   const resolvedLocation = locationWasExplicit
     ? location.trim()
     : DEFAULT_LOCATION;
+  const resolvedSiteId = LOCATION_SITE_IDS[resolvedLocation] ?? DEFAULT_SITE_ID;
 
   console.log("--- GHL Custom Action received ---");
   console.dir(req.body, { depth: null });
@@ -323,13 +331,13 @@ app.post("/webhooks/ghl-schedule-query", async (req, res) => {
 
     console.log("Mindbody request URL:", url.toString());
 
-    let accessToken = await getMindbodyAccessToken();
+    let accessToken = await getMindbodyAccessToken(resolvedSiteId);
 
     let mbResponse = await fetch(url, {
       method: "GET",
       headers: {
         "Api-Key": MINDBODY_API_KEY,
-        SiteId: String(MINDBODY_SITE_ID),
+        SiteId: String(resolvedSiteId),
         Authorization: `Bearer ${accessToken}`,
       },
     });
@@ -341,13 +349,13 @@ app.post("/webhooks/ghl-schedule-query", async (req, res) => {
       console.warn(
         "Mindbody API returned 401 — refreshing access token and retrying once.",
       );
-      cachedToken = null;
-      accessToken = await getMindbodyAccessToken();
+      delete tokenCacheBySite[resolvedSiteId];
+      accessToken = await getMindbodyAccessToken(resolvedSiteId);
       mbResponse = await fetch(url, {
         method: "GET",
         headers: {
           "Api-Key": MINDBODY_API_KEY,
-          SiteId: String(MINDBODY_SITE_ID),
+          SiteId: String(resolvedSiteId),
           Authorization: `Bearer ${accessToken}`,
         },
       });
@@ -396,7 +404,14 @@ app.post("/webhooks/ghl-schedule-query", async (req, res) => {
         classMatchesLocation(c, resolvedLocation),
       );
       if (!locationMatchedAnything) {
-        summary = `I don't have a location called '${location.trim()}' — we have two locations: ${KNOWN_LOCATIONS.join(" and ")}. Which one would you like?`;
+        // Joins with commas plus a final "and" (Oxford-comma style) so
+        // three-or-more locations read naturally, e.g.
+        // "Albertson, East Meadow, and Fresh Meadows".
+        const locationsList =
+          KNOWN_LOCATIONS.length > 2
+            ? `${KNOWN_LOCATIONS.slice(0, -1).join(", ")}, and ${KNOWN_LOCATIONS[KNOWN_LOCATIONS.length - 1]}`
+            : KNOWN_LOCATIONS.join(" and ");
+        summary = `I don't have a location called '${location.trim()}' — we have three locations: ${locationsList}. Which one would you like?`;
       }
     }
     const classNameWasExplicit = Boolean(className && className.trim());
