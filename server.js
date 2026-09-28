@@ -47,7 +47,7 @@ if (!MINDBODY_API_KEY || !MINDBODY_STAFF_USERNAME || !MINDBODY_STAFF_PASSWORD) {
 // East Meadow share a site; Fresh Meadows is on its own.
 const LOCATION_SITE_IDS = {
   Albertson: 5744518,
-  "East Meadow": 5744518,
+  "East Meadow": 5756786,
   "Fresh Meadows": 5755023,
 };
 const DEFAULT_SITE_ID = 5744518;
@@ -310,7 +310,7 @@ function classIsUpcoming(mbClass, nowInStudioZone) {
 // Pulls just the fields we care about out of a raw Mindbody class object.
 function simplifyClass(mbClass) {
   return {
-    name: (mbClass.ClassDescription?.Name ?? "Unknown class").trim(),
+    name: (mbClass.ClassDescription?.Name ?? "Unknown class").replace(/\s*\{[^}]*\}/g, "").trim(),
     time: formatClassTime(mbClass.StartDateTime),
     instructor: mbClass.Staff?.Name ?? "TBD",
     location: mbClass.Location?.Name ?? "the studio",
@@ -379,21 +379,6 @@ app.post("/webhooks/ghl-schedule-query", async (req, res) => {
   const { userQuery, date, location, className } = req.body;
 
   const locationWasExplicit = Boolean(location && location.trim());
-
-  // New default behavior: if no location was given, don't silently assume
-  // one — ask the caller which of the three locations they mean, same style
-  // as the existing "location not recognized" message.
-  if (!locationWasExplicit) {
-    const locationsList =
-      KNOWN_LOCATIONS.length > 2
-        ? `${KNOWN_LOCATIONS.slice(0, -1).join(", ")}, and ${KNOWN_LOCATIONS[KNOWN_LOCATIONS.length - 1]}`
-        : KNOWN_LOCATIONS.join(" and ");
-    console.log("No location given — asking caller to choose one.");
-    return res.status(200).json({
-      response: `We have three locations: ${locationsList}. Which one would you like the schedule for?`,
-      moreClasses: [],
-    });
-  }
 
   // Resolve the caller's raw location phrase to a canonical known location,
   // tolerating singular/plural/possessive differences (e.g. "Fresh Meadow"
