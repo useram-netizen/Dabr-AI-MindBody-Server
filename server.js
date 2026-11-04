@@ -43,12 +43,12 @@ if (!MINDBODY_API_KEY || !MINDBODY_STAFF_USERNAME || !MINDBODY_STAFF_PASSWORD) {
   process.exit(1);
 }
 
-// Each location can live on a different Mindbody Site ID. Albertson and
-// East Meadow share a site; Fresh Meadows is on its own.
+// Each location can live on a different Mindbody Site ID.
 const LOCATION_SITE_IDS = {
   Albertson: 5744518,
   "East Meadow": 5756786,
   "Fresh Meadows": 5755023,
+  Commack: 5756457,
 };
 const DEFAULT_SITE_ID = 5744518;
 
@@ -57,7 +57,7 @@ const DEFAULT_LOCATION = "Albertson";
 
 // The full set of valid locations for this client, used when we need to
 // tell a caller their requested location wasn't recognized.
-const KNOWN_LOCATIONS = ["Albertson", "East Meadow", "Fresh Meadows"];
+const KNOWN_LOCATIONS = ["Albertson", "East Meadow", "Fresh Meadows", "Commack"];
 
 // Don't let the spoken summary ramble on forever — only mention the
 // next few upcoming classes.
@@ -503,7 +503,7 @@ app.post("/webhooks/ghl-schedule-query", async (req, res) => {
           KNOWN_LOCATIONS.length > 2
             ? `${KNOWN_LOCATIONS.slice(0, -1).join(", ")}, and ${KNOWN_LOCATIONS[KNOWN_LOCATIONS.length - 1]}`
             : KNOWN_LOCATIONS.join(" and ");
-        summary = `I don't have a location called '${location.trim()}' — we have three locations: ${locationsList}. Which one would you like?`;
+        summary = `I don't have a location called '${location.trim()}' — we have ${KNOWN_LOCATIONS.length} locations: ${locationsList}. Which one would you like?`;
       }
     }
     const classNameWasExplicit = Boolean(className && className.trim());
