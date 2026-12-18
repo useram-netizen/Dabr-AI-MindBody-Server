@@ -49,6 +49,7 @@ const LOCATION_SITE_IDS = {
   "East Meadow": 5756786,
   "Fresh Meadows": 5755023,
   Commack: 5756457,
+  Huntington: 5757553,
 };
 const DEFAULT_SITE_ID = 5744518;
 
@@ -57,7 +58,13 @@ const DEFAULT_LOCATION = "Albertson";
 
 // The full set of valid locations for this client, used when we need to
 // tell a caller their requested location wasn't recognized.
-const KNOWN_LOCATIONS = ["Albertson", "East Meadow", "Fresh Meadows", "Commack"];
+const KNOWN_LOCATIONS = [
+  "Albertson",
+  "East Meadow",
+  "Fresh Meadows",
+  "Commack",
+  "Huntington",
+];
 
 // Don't let the spoken summary ramble on forever — only mention the
 // next few upcoming classes.
